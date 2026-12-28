@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coin-Scanner</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#272b35;--text:#e8eaf0;--mute:#8b92a5;--up:#3ecf8e;--down:#f2646c;--warn:#f0b35a;--acc:#9d8cff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif}
+main,header{max-width:860px;margin:0 auto;padding:12px}
+header{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+h1{font-size:18px;margin:0;flex:1}
+h2{font-size:15px;margin:22px 0 8px}
+button,.btn,input,select{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;text-decoration:none}
+button,.btn{cursor:pointer;display:inline-block}
+.buy,.sell,.sellhalf,.buyhalf{font-weight:700;color:#111;border:0}.buy{background:var(--up)}.buyhalf{background:#a8e6c9}.sell{background:var(--down)}.sellhalf{background:var(--warn)}
+.pink{background:#ff5fb0;color:#111;font-weight:700;border:0}
+.primary{background:var(--acc);border-color:var(--acc);color:#111;font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row>.grow{flex:1;min-width:140px}
+.mute{color:var(--mute);font-size:13px}
+.up{color:var(--up)}.down{color:var(--down)}.warn{color:var(--warn)}
+.tag{font-size:12px;font-weight:700;border-radius:6px;padding:2px 8px;border:1px solid currentColor}
+label{display:block;font-size:13px;color:var(--mute);margin:8px 0 4px}
+details input{width:100%}
+</style>
+</head>
+<body>
+<header>
+  <h1>Coin-Scanner</h1>
+  <span id="status" class="mute">startet…</span>
+  <button id="connect">Phantom verbinden</button>
+</header>
+<main>
+  <div class="card mute">Keine Anlageberatung. Memecoins können komplett wertlos werden. Die Signale sind ungetestete Regeln: erst im Testmodus prüfen. Gib niemals deine Seed-Phrase ein.</div>
+
+  <div class="card row">
+    <span>Budget pro Woche (€)</span>
+    <input id="budget" type="number" min="10" max="1000" value="50" style="width:90px">
+    <span id="rest" class="mute grow"></span>
+    <label style="margin:0"><input type="checkbox" id="paper" checked> Testmodus (kein echtes Geld)</label>
+  </div>
+
+  <div id="confirm"></div>
+
+  <h2>Offene Positionen</h2>
+  <div id="positions"></div>
+
+  <h2>Kandidaten</h2>
+  <div class="row card">
+    <select id="filter"><option value="all">Alle</option><option value="new">Neu (unter 24 h)</option><option value="old">Etabliert (ab 7 Tagen)</option></select>
+    <input id="addr" class="grow" placeholder="Token-Adresse selbst hinzufügen">
+    <button id="add">Hinzufügen</button>
+  </div>
+  <div id="coins"></div>
+
+  <h2>Bilanz</h2>
+  <div id="stats" class="card"></div>
+  <div class="row"><button id="export">Trades für die Auswertung kopieren</button><button id="reset" class="pink">Test neu starten</button></div>
+
+  <details class="card">
+    <summary>Benachrichtigungen &amp; Handy</summary>
+    <p><button id="notify">Browser-Benachrichtigungen erlauben</button></p>
+    <label>Telegram Bot-Token (von @BotFather)</label><input id="tgToken" type="password" autocomplete="off">
+    <label>Telegram Chat-ID</label><input id="tgChat">
+    <p><button id="tgTest">Testnachricht senden</button></p>
+    <label>Wächter-Adresse (Cloudflare, optional)</label><input id="wUrl" placeholder="https://….workers.dev">
+    <label>Wächter-Passwort</label><input id="wKey" type="password" autocomplete="off">
+    <p><a id="inPhantom" class="btn">Diese Seite in der Phantom-App öffnen</a></p>
+    <p class="mute">Ohne Wächter kommen Alarme nur, solange diese Seite geöffnet ist. Alle Daten bleiben in deinem Browser.</p>
+  </details>
+</main>
+
+<script src="https://plugin.jup.ag/plugin-v1.js" data-preload defer></script>
+<script>
+"use strict";
+// ---------- Regeln (hier kannst du drehen) ----------
+const R = {
+  minLiquidity: 30000,   // USD
+  minVolume1h: 5000,     // USD
+  minAgeMin: 30,         // die ersten Minuten meiden (Sniper)
+  maxPump1h: 100,        // % – nicht hinterherlaufen
+  maxRugScore: 30,       // RugCheck 0–100, höher = riskanter
+  minLpLocked: 80,       // % – nur für Coins unter 7 Tagen
+  minScore: 65,
+  stop: -20,             // % vom Einstieg
+  earlyStop: -10,        // % – früher raus, wenn er klar weiter fällt
+  bigWin: 50,            // ab diesem Hoch enger nachziehen …
+  bigTrail: 10,          // … auf so viel % unter dem Hoch
+  trailFrom: 20,         // % Gewinn, ab dem der Trailing-Stop gilt
+  trail: 15,             // % unter dem Hoch
+  maxHours: 6,           // Zeit-Stop, wenn nichts passiert
+  liqDrop: 30,           // % Liquiditätsverlust = Notausstieg
+  cost: 3,               // % geschätzte Gebühren + Slippage je Trade (Testmodus)
+  shares: [[85, 0.30], [75, 0.20], [0, 0.10]], // ab Score → Anteil am Wochenbudget
+  minStake: 10           // € – kleinere Käufe lohnen wegen Gebühren nicht
+};
+const SOL = "So11111111111111111111111111111111111111112";
+const API = "https://api.dexscreener.com";
+const ADDR = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+let positions = load("positions", []), closed = load("closed", []), watch = load("watch", []);
+let ledger = load("ledger", []);
+const wanted = (a => ADDR.test(a || "") ? a : null)(new URLSearchParams(location.search).get("buy"));
+const selling = new URLSearchParams(location.search).get("sell");
+const query = new URLSearchParams(location.search), linkPrice = +query.get("p"), linkTime = +query.get("t");
+// Kauflink: 6 Minuten gültig, solange der Preis nah genug ist und kein Filter anschlägt
+const linkValid = c => c.addr === wanted && linkPrice > 0 && Date.now() - linkTime < 360000 &&
+  !c.fails.length && c.rug.checked && c.price <= linkPrice * 1.04 &&
+  (c.price >= linkPrice * 0.95 || (c.price >= linkPrice * 0.85 && c.c5 > 0 && c.buy5 >= 0.55)) // gefallen ist ok, wenn er wieder steigt;
+const buyable = c => (c.sig[0] === "KAUFZONE" || linkValid(c)) && !positions.some(p => p.addr === c.addr);
+let coins = [], solUsd = 0, eurUsd = 1.1, eurLive = false;
+const rugCache = {}, alerted = {};
+
+async function getJson(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+// Pro Token den Pool mit der höchsten Liquidität holen
+async function pairsFor(addresses) {
+  const best = {};
+  for (let i = 0; i < addresses.length; i += 30) {
+    const list = await getJson(`${API}/tokens/v1/solana/${addresses.slice(i, i + 30).join(",")}`);
+    for (const p of list) {
+      const a = p.baseToken?.address;
+      if (a && addresses.includes(a) && (!best[a] || (p.liquidity?.usd || 0) > (best[a].liquidity?.usd || 0))) best[a] = p;
+    }
+  }
+  return best;
+}
+
+function metrics(p) {
+  const tx = t => p.txns?.[t] || { buys: 0, sells: 0 };
+  const share = t => { const x = tx(t), n = x.buys + x.sells; return n ? x.buys / n : 0; };
+  return {
+    addr: p.baseToken.address, name: p.baseToken.symbol, url: p.url,
+    x: (p.info?.socials || []).map(s => s.url || "").find(u => /^https:\/\/(x|twitter)\.com\//.test(u)) || "",
+    price: +p.priceUsd || 0, liq: p.liquidity?.usd || 0,
+    v1: p.volume?.h1 || 0, v5: p.volume?.m5 || 0,
+    c5: p.priceChange?.m5 || 0, c1: p.priceChange?.h1 || 0,
+    buy1: share("h1"), buy5: share("m5"), sells1: tx("h1").sells,
+    ageMin: p.pairCreatedAt ? (Date.now() - p.pairCreatedAt) / 60000 : 0
+  };
+}
+
+function hardFails(m) {
+  const f = [];
+  if (m.liq < R.minLiquidity) f.push("zu wenig Liquidität");
+  if (m.v1 < R.minVolume1h) f.push("zu wenig Volumen");
+  if (m.ageMin < R.minAgeMin) f.push("zu neu");
+  if (m.c1 > R.maxPump1h) f.push("schon zu stark gestiegen");
+  if (m.sells1 < 5) f.push("kaum Verkäufe (Honeypot-Verdacht)");
+  return f;
+}
+
+async function rugCheck(m) {
+  const c = rugCache[m.addr];
+  if (c && Date.now() - c.t < 300000) return c.v;
+  let v;
+  try {
+    const j = await getJson(`https://api.rugcheck.xyz/v1/tokens/${m.addr}/report/summary`);
+    const fails = (j.risks || []).filter(r => r.level === "danger").map(r => r.name);
+    const score = j.score_normalised;
+    if (typeof score !== "number") throw new Error("Format");
+    if (score > R.maxRugScore) fails.push("Risiko-Score " + score);
+    if (m.ageMin < 10080 && !(j.lpLockedPct >= R.minLpLocked)) fails.push("Liquidität nicht gesperrt");
+    v = { checked: true, score, fails };
+  } catch { v = { checked: false, score: null, fails: [] }; }
+  rugCache[m.addr] = { t: Date.now(), v };
+  return v;
+}
+
+function score(m, rug) {
+  const clamp = x => Math.max(0, Math.min(1, x));
+  return Math.round(
+    20 * clamp(m.liq / 100000) +
+    20 * clamp((m.buy1 - 0.45) / 0.2) +
+    15 * clamp((m.buy5 - 0.45) / 0.2) +
+    15 * clamp((m.v5 * 12) / (m.v1 || 1) / 1.5) +   // Volumen zieht an?
+    15 * (m.c1 > 5 && m.c1 < 60 ? 1 : m.c1 > 0 ? 0.5 : 0) +
+    15 * (rug.checked ? clamp(1 - rug.score / 50) : 0));
+}
+
+function signal(c) {
+  if (c.fails.length) return ["NICHT KAUFEN", "down"];
+  if (!c.rug.checked) return ["UNGEPRÜFT", "warn"];
+  if (c.score < R.minScore) return ["BEOBACHTEN", "mute"];
+  // Kaufen nur, wenn er gerade ruhig steigt – nicht im Absturz und nicht nach einem Sprung
+  if (c.c1 < 8 || c.c1 > 60 || c.c5 < 0.5 || c.c5 > 8 || c.buy5 < 0.55) return ["WARTEN", "warn"];
+  return ["KAUFZONE", "up"];
+}
+
+async function scan() {
+  try {
+    const lists = await Promise.allSettled([
+      "/token-boosts/latest/v1", "/token-boosts/top/v1", "/token-profiles/latest/v1"
+    ].map(u => getJson(API + u)));
+    const found = lists.flatMap(l => l.status === "fulfilled" ? l.value : [])
+      .filter(t => t.chainId === "solana").map(t => t.tokenAddress);
+    const addrs = [...new Set([...(wanted ? [wanted] : []), ...watch, ...found])].filter(a => ADDR.test(a) && a !== SOL).slice(0, 90);
+    if (!addrs.length) throw new Error("keine Daten");
+    const best = await pairsFor(addrs);
+    const list = Object.values(best).map(metrics).filter(m => m.price > 0);
+    const out = [];
+    for (const m of list) {
+      const hard = hardFails(m);
+      const rug = hard.length ? { checked: false, score: null, fails: [] } : await rugCheck(m);
+      const c = { ...m, rug, fails: [...hard, ...rug.fails], watched: watch.includes(m.addr) };
+      c.score = score(m, rug); c.sig = signal(c);
+      out.push(c);
+    }
+    coins = out.sort((a, b) => (b.sig[0] === "KAUFZONE") - (a.sig[0] === "KAUFZONE") || b.score - a.score);
+    for (const c of coins) if (c.sig[0] === "KAUFZONE") alertOnce("buy" + c.addr, `Kaufzone: ${c.name} (Score ${c.score})`, "?buy=" + c.addr);
+    $("status").textContent = "aktualisiert " + new Date().toLocaleTimeString("de-DE");
+  } catch (e) { $("status").textContent = "Daten nicht erreichbar (" + e.message + ")"; }
+  renderCoins(); renderConfirm();
+}
+
+async function rates() {
+  try { const s = (await pairsFor([SOL]))[SOL]; solUsd = +s.priceUsd || solUsd; } catch {}
+  try { eurUsd = (await getJson("https://api.frankfurter.dev/v1/latest?base=EUR&symbols=USD")).rates.USD; eurLive = true; } catch {}
+  showAmount();
+}
+const weekStart = () => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
+const budget = () => Math.max(10, Math.min(1000, +$("budget").value || 50));
+const remaining = () => Math.max(0, budget() - ledger.filter(l => l.t >= weekStart() && l.paper === $("paper").checked).reduce((x, l) => x + l.eur, 0));
+function stakeFor(score) {
+  const share = R.shares.find(x => score >= x[0])[1];
+  const eur = Math.floor(Math.min(remaining(), Math.max(R.minStake, budget() * share)));
+  return eur >= R.minStake ? eur : 0;
+}
+const toSol = eur => solUsd ? (eur * eurUsd / solUsd).toFixed(4) : "";
+function showAmount() {
+  $("rest").textContent = `diese Woche noch ${remaining().toFixed(0)} € frei${eurLive ? "" : " (Eurokurs geschätzt)"}`;
+}
+
+// ---------- Positionen & Verkaufsregeln ----------
+function exitSignal(p, price, liq, falling) {
+  const gain = (price / p.entry - 1) * 100;
+  const fromPeak = (1 - price / p.peak) * 100;
+  if (liq < p.liq * (1 - R.liqDrop / 100)) return "SOFORT VERKAUFEN: Liquidität bricht weg";
+  if (gain <= R.stop) return "VERKAUFEN: Stop-Loss";
+  if (gain <= R.earlyStop && falling) return "VERKAUFEN: fällt weiter, früh raus";
+  const top = (p.peak / p.entry - 1) * 100;
+  if (top >= R.bigWin && fromPeak >= R.bigTrail) return "VERKAUFEN: Rücksetzer nach großem Gewinn";
+  if (top >= R.trailFrom && fromPeak >= R.trail) return "VERKAUFEN: Kurs fällt vom Hoch";
+  if ((Date.now() - p.time) / 3600000 >= R.maxHours && gain < 10) return "VERKAUFEN: Zeit abgelaufen";
+  return "";
+}
+
+let watching = false;
+async function watchPositions() {
+  if (watching || !positions.length) return;
+  watching = true;
+  try {
+    const best = await pairsFor([...new Set(positions.map(p => p.addr))]);
+    refresh();
+    for (const p of positions) {
+      const pair = best[p.addr];
+      if (!pair) continue;
+      p.price = +pair.priceUsd || p.price;
+      p.liqNow = pair.liquidity?.usd || 0;
+      p.peak = Math.max(p.peak, p.price);
+      const m = metrics(pair);
+      p.signal = exitSignal(p, p.price, p.liqNow, m.c5 <= -3 && m.buy5 < 0.45);
+      p.stale = false;
+      if (p.signal) alertOnce(p.id + p.signal, `${p.name}: ${p.signal}`, "?sell=" + p.addr);
+    }
+  } catch { positions.forEach(p => p.stale = true); }
+  watching = false;
+  if (positions.some(p => p.stale)) { const s = positions; refresh(); positions.forEach(p => p.stale = s.some(x => x.id === p.id && x.stale)); }
+  save("positions", positions);
+  renderPositions();
+  if (selling) renderConfirm();
+}
+
+// Immer den gespeicherten Stand holen – sonst schreibt ein alter Tab verkaufte Positionen zurück
+function refresh() { positions = load("positions", []); ledger = load("ledger", []); closed = load("closed", []); }
+function redrawAll() { refresh(); showAmount(); renderPositions(); renderStats(); renderConfirm(); renderCoins(); }
+addEventListener("storage", redrawAll);
+addEventListener("pageshow", redrawAll);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) redrawAll(); });
+function record(c, eur, paper) {
+  refresh();
+  if (positions.some(p => p.addr === c.addr)) return;
+  const id = Date.now() + c.addr;
+  positions.push({ id, addr: c.addr, name: c.name, entry: c.price, price: c.price, peak: c.price,
+    liq: c.liq, liqNow: c.liq, time: Date.now(), eur, paper, signal: "", half: false,
+    info: { score: c.score, c1: c.c1, c5: c.c5, buy5: Math.round(c.buy5 * 100), liq: Math.round(c.liq), ageMin: Math.round(c.ageMin) } });
+  ledger.push({ id, t: Date.now(), eur, paper });
+  persist();
+}
+function persist() {
+  save("positions", positions); save("ledger", ledger);
+  showAmount(); renderPositions(); renderConfirm(); renderCoins(); sync();
+}
+function discard(id) {
+  refresh();
+  positions = positions.filter(p => p.id !== id); ledger = ledger.filter(l => l.id !== id);
+  persist();
+}
+// Ein Tipp: Signal nochmal prüfen, Betrag berechnen, Tausch öffnen
+function confirmBuy(addr, part = 1) {
+  refresh();
+  const c = coins.find(x => x.addr === addr);
+  if (!c || !buyable(c)) return;
+  const eur = part < 1 ? Math.max(R.minStake, Math.floor(stakeFor(c.score) * part)) : stakeFor(c.score), paper = $("paper").checked;
+  if (!stakeFor(c.score) || eur > remaining()) return alert("Wochenbudget aufgebraucht.");
+  if (paper) return record(c, eur, true);
+  const sol = toSol(eur);
+  if (!sol) return alert("SOL-Kurs noch nicht geladen.");
+  swap(SOL, addr, sol, () => record(c, eur, false));
+}
+// Wächter über offene Positionen informieren (nur bei Änderungen)
+function sync() {
+  const url = $("wUrl").value.trim(), key = $("wKey").value.trim();
+  if (!url.startsWith("https://") || !key) return;
+  fetch(url, { method: "POST", headers: { Authorization: "Bearer " + key },
+    body: JSON.stringify(positions.map(({ id, addr, name, entry, liq, time, half, eur, paper }) => ({ id, addr, name, entry, liq, time, half, eur, paper }))) })
+    .then(r => { if (!r.ok) throw 0; }).catch(() => { $("status").textContent = "Wächter nicht erreichbar!"; });
+}
+
+function close(id, part) {
+  refresh();
+  const p = positions.find(x => x.id === id);
+  if (!p) return;
+  const eur = p.eur * part;
+  const pnl = eur * (p.price / p.entry - 1) - eur * R.cost / 100;
+  closed.push({ name: p.name, pnl, paper: p.paper, time: Date.now(), eur, gain: +((p.price / p.entry - 1) * 100).toFixed(1),
+    peak: +((p.peak / p.entry - 1) * 100).toFixed(1), minutes: Math.round((Date.now() - p.time) / 60000), reason: p.signal, info: p.info });
+  if (part < 1) { p.eur -= eur; p.half = true; p.signal = ""; }
+  else positions = positions.filter(x => x.id !== id);
+  save("closed", closed);
+  persist(); renderStats();
+}
+
+// ---------- Tauschen: Handy = Phantom-App, PC = Jupiter-Fenster ----------
+const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+const caip = a => a === SOL ? "" : encodeURIComponent("solana:101/address:" + a);
+function swap(from, to, amount, done) {
+  if (isMobile && !window.phantom?.solana) {
+    if (amount && done) alert(`In Phantom als Betrag eintragen: ${amount} SOL`);
+    done?.(); // Phantom-Link meldet nichts zurück
+    location.href = `https://phantom.com/ul/v1/swap?buy=${caip(to)}&sell=${caip(from)}`;
+  } else if (window.Jupiter) {
+    window.Jupiter.init({ displayMode: "modal", onSuccess: () => done?.(),
+      formProps: { initialInputMint: from, initialOutputMint: to, initialAmount: amount || undefined } });
+  } else { window.open(`https://jup.ag/swap?sell=${from}&buy=${to}`, "_blank", "noopener"); done?.(); }
+}
+
+// ---------- Alarme ----------
+function telegram(text) {
+  const t = $("tgToken").value.trim(), chat = $("tgChat").value.trim();
+  if (!t || !chat) return Promise.resolve(false);
+  return fetch(`https://api.telegram.org/bot${encodeURIComponent(t)}/sendMessage?chat_id=${encodeURIComponent(chat)}&text=${encodeURIComponent(text)}`)
+    .then(r => r.ok, () => false);
+}
+function alertOnce(key, text, query) {
+  if (Date.now() - (alerted[key] || 0) < 900000) return;
+  alerted[key] = Date.now();
+  try { if (Notification.permission === "granted") new Notification(text); } catch {}
+  navigator.vibrate?.(300);
+  const url = location.origin + location.pathname + query;
+  if (!$("wUrl").value) telegram(`${text}\nhttps://phantom.app/ul/browse/${encodeURIComponent(url)}?ref=${encodeURIComponent(location.origin)}`);
+}
+
+// ---------- Anzeige ----------
+const pct = x => `<span class="${x >= 0 ? "up" : "down"}">${x >= 0 ? "+" : ""}${x.toFixed(1)} %</span>`;
+const fmt = x => "$" + (x >= 1 ? x.toFixed(2) : x.toPrecision(4));
+const usd = x => "$" + Math.round(x).toLocaleString("de-DE");
+
+function confirmButton(c) {
+  if (!buyable(c)) return "";
+  const eur = stakeFor(c.score), test = $("paper").checked ? " (Test)" : "";
+  const half = Math.max(R.minStake, Math.floor(eur / 2));
+  return eur ? `<button class="buy" data-confirm="${c.addr}">KAUFEN ${eur} €${test}</button>` +
+    (half < eur ? `<button class="buyhalf" data-confirmhalf="${c.addr}">WENIGER KAUFEN ${half} €${test}</button>` : "")
+    : `<span class="warn">Wochenbudget aufgebraucht</span>`;
+}
+function renderConfirm() {
+  if (selling) {
+    const p = positions.find(x => x.addr === selling);
+    return $("confirm").innerHTML = !p ? "" : `<div class="card" style="border-color:var(--down)">
+      <div class="row"><strong class="grow">Verkaufen: ${esc(p.name)}</strong>${pct((p.price / p.entry - 1) * 100)}</div>
+      <div class="mute">${p.signal || "Gerade kein Verkaufssignal"} · Einsatz ${p.eur.toFixed(0)} €</div>
+      ${sellButtons(p)}</div>`;
+  }
+  const open = buyable;
+  const c = wanted ? coins.find(x => x.addr === wanted) : coins.find(open);
+  if (!c) return $("confirm").innerHTML = "";
+  if (positions.some(p => p.addr === c.addr)) return $("confirm").innerHTML = wanted ? `<div class="card">✅ ${esc(c.name)} ist gekauft und steht unter "Offene Positionen".</div>` : "";
+  $("confirm").innerHTML = `<div class="card" style="border-color:var(--acc)">
+    <div class="row"><strong class="grow">Vorschlag: ${esc(c.name)}</strong><span>Score ${c.score}</span></div>
+    <div class="mute">${fmt(c.price)} · 1 Std ${pct(c.c1)} · Liquidität ${usd(c.liq)}</div>
+    ${c.addr === wanted && linkPrice > 0 ? `<div>Seit der Nachricht: ${pct((c.price / linkPrice - 1) * 100)}</div>` : ""}
+    <div class="row" style="margin-top:8px">${open(c) ? confirmButton(c) : `<span class="warn">Signal abgelaufen – nicht mehr kaufen.</span>`}</div></div>`;
+}
+function renderCoins() {
+  const f = $("filter").value;
+  const list = coins.filter(c => f === "all" || (f === "new" ? c.ageMin < 1440 : c.ageMin >= 10080))
+    .filter(c => (c.watched || !c.fails.length) && !positions.some(p => p.addr === c.addr)).slice(0, 25);
+  const hidden = coins.filter(c => c.fails.length).length;
+  $("coins").innerHTML = list.map(c => `
+    <div class="card">
+      <div class="row"><strong class="grow">${esc(c.name)}</strong><span>Score ${c.score}</span><span class="tag ${c.sig[1]}">${c.sig[0]}</span></div>
+      <div class="mute">${fmt(c.price)} · 5 Min ${pct(c.c5)} · 1 Std ${pct(c.c1)} · Liquidität ${usd(c.liq)}</div>
+      ${c.fails.length ? `<div class="down">${esc(c.fails.join(", "))}</div>` : ""}
+      <div class="row" style="margin-top:8px">
+        ${c.fails.length || !c.rug.checked ? "" : `
+          ${confirmButton(c)}`}
+        <a class="btn" target="_blank" rel="noopener" href="https://dexscreener.com/solana/${c.addr}">Chart</a>
+        <a class="btn" target="_blank" rel="noopener" href="https://rugcheck.xyz/tokens/${c.addr}">Sicherheit</a>
+        ${c.x ? `<a class="btn" target="_blank" rel="noopener" href="${esc(c.x)}">X / Twitter</a>` : ""}
+        ${c.watched ? `<button data-unwatch="${c.addr}">Entfernen</button>` : ""}
+      </div>
+    </div>`).join("") + `<div class="mute">${list.length ? "" : "Gerade kein Coin, der alle Filter besteht. "}${hidden} Coins aussortiert.</div>`;
+}
+
+function sellButtons(p) {
+  const id = esc(p.id), test = p.paper ? " (Test)" : "";
+  return `${p.paper ? "" : `<div class="row" style="margin-top:8px"><button class="sell" data-sell="${p.addr}">1. In Phantom verkaufen</button><span class="mute">2. danach antippen, was du verkauft hast:</span></div>`}
+    <div class="row" style="margin-top:8px">
+      <button class="sell" data-close="${id}">${p.paper ? "ALLES VERKAUFEN" : "ALLES VERKAUFT"}${test}</button>
+      <button class="sellhalf" data-half="${id}">${p.paper ? "HÄLFTE VERKAUFEN" : "HÄLFTE VERKAUFT"}${test}</button>
+      <button data-discard="${id}">Abbrechen (nicht gekauft)</button>
+    </div>`;
+}
+function renderPositions() {
+  $("positions").innerHTML = positions.map(p => `
+    <div class="card">
+      <div class="row"><strong class="grow">${esc(p.name)} ${p.paper ? '<span class="mute">(Test)</span>' : ""}</strong>${pct((p.price / p.entry - 1) * 100)}</div>
+      <div class="mute">${p.eur.toFixed(0)} € · Einstieg ${fmt(p.entry)} · Hoch ${fmt(p.peak)} · jetzt ${fmt(p.price)}</div>
+      ${p.stale ? `<div class="warn">Kurs veraltet – selbst im Chart prüfen!</div>` : ""}
+      ${p.signal ? `<div class="down"><strong>${p.signal}</strong></div>` : ""}
+      ${sellButtons(p)}
+    </div>`).join("") || `<div class="mute">Keine offenen Positionen.</div>`;
+}
+
+function renderStats() {
+  const line = (label, l) => {
+    const sum = l.reduce((s, t) => s + t.pnl, 0), wins = l.filter(t => t.pnl > 0).length;
+    return `<div>${label}: ${l.length} Verkäufe, ${l.length ? Math.round(wins / l.length * 100) : 0} % im Plus, Ergebnis <span class="${sum >= 0 ? "up" : "down"}">${sum.toFixed(2)} €</span></div>`;
+  };
+  let start = load("testStart", 0);
+  if (!start) save("testStart", start = Math.min(Date.now(), ...closed.filter(t => t.paper).map(t => t.time)));
+  $("stats").innerHTML = `<div class="mute">Test läuft seit ${new Date(start).toLocaleString("de-DE")}</div>` + line("Test", closed.filter(t => t.paper)) + line("Echt", closed.filter(t => !t.paper));
+}
+
+// ---------- Bedienung ----------
+document.addEventListener("click", e => {
+  const d = e.target.closest("button")?.dataset;
+  if (!d) return;
+  if (d.confirm) confirmBuy(d.confirm);
+  if (d.confirmhalf) confirmBuy(d.confirmhalf, 0.5);
+  if (d.discard) discard(d.discard);
+  if (d.sell) swap(d.sell, SOL);
+  if (d.half) close(d.half, 0.5);
+  if (d.close) close(d.close, 1);
+  if (d.unwatch) { watch = watch.filter(a => a !== d.unwatch); save("watch", watch); scan(); }
+});
+$("add").onclick = () => {
+  const a = $("addr").value.trim();
+  if (!ADDR.test(a)) return alert("Das ist keine gültige Solana-Adresse.");
+  if (!watch.includes(a)) watch.push(a);
+  save("watch", watch); $("addr").value = ""; scan();
+};
+$("filter").onchange = renderCoins;
+$("reset").onclick = () => {
+  if (!confirm("Test wirklich neu starten? Test-Positionen, Test-Bilanz und Test-Budget werden gelöscht.")) return;
+  if (!confirm("Ganz sicher? Das kann man nicht rückgängig machen.")) return;
+  refresh();
+  positions = positions.filter(p => !p.paper); ledger = ledger.filter(l => !l.paper); closed = closed.filter(t => !t.paper);
+  save("closed", closed); save("testStart", Date.now()); persist(); renderStats();
+};
+$("export").onclick = async () => {
+  refresh();
+  const text = JSON.stringify(closed.map(({ time, ...t }) => ({ ...t, zeit: new Date(time).toLocaleString("de-DE") })));
+  try { await navigator.clipboard.writeText(text); alert(closed.length + " Trades kopiert. Jetzt in den Chat einfügen."); }
+  catch { prompt("Alles markieren und kopieren:", text); }
+};
+const redraw = () => { showAmount(); renderConfirm(); renderCoins(); };
+$("budget").value = load("budget", 50);
+$("budget").onchange = () => { $("budget").value = budget(); save("budget", budget()); redraw(); };
+$("paper").checked = load("paper", true);
+$("paper").onchange = () => { save("paper", $("paper").checked); redraw(); };
+$("notify").onclick = () => window.Notification?.requestPermission();
+$("tgTest").onclick = async () => alert(await telegram("Test vom Coin-Scanner") ? "Gesendet." : "Fehlgeschlagen: Token und Chat-ID prüfen.");
+for (const id of ["tgToken", "tgChat", "wUrl", "wKey"]) { $(id).value = load(id, ""); $(id).onchange = () => { save(id, $(id).value.trim()); if (id[0] === "w") sync(); }; }
+$("connect").onclick = async () => {
+  const w = window.phantom?.solana;
+  if (!w) return isMobile ? $("inPhantom").click() : window.open("https://phantom.com/download", "_blank", "noopener");
+  try { const r = await w.connect(); const k = r.publicKey.toString(); $("connect").textContent = k.slice(0, 4) + "…" + k.slice(-4); } catch {}
+};
+$("inPhantom").href = `https://phantom.app/ul/browse/${encodeURIComponent(location.href)}?ref=${encodeURIComponent(location.origin)}`;
+
+showAmount(); renderPositions(); renderStats(); if (positions.length) sync();
+rates().then(scan);
+setInterval(scan, 60000);
+setInterval(watchPositions, 5000);
+setInterval(rates, 120000);
+</script>
+</body>
+</html>
