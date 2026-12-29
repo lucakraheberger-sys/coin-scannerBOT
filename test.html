@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Regel-Test</title>
+<style>body{background:#0f1115;color:#e8eaf0;font:15px system-ui,sans-serif;max-width:900px;margin:auto;padding:14px}
+button{font:inherit;font-weight:700;background:#9d8cff;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
+table{width:100%;border-collapse:collapse;margin-top:12px}td,th{border-bottom:1px solid #272b35;padding:6px;text-align:right}td:first-child,th:first-child{text-align:left}
+.up{color:#3ecf8e}.down{color:#f2646c}.mute{color:#8b92a5;font-size:13px}</style></head><body>
+<h2>Regel-Test mit alten Kursen</h2>
+<p class="mute">Spielt Kauf- und Verkaufsregeln an Minutenkerzen durch. Die Coins sind heute auffällige Coins, abgestürzte und verschwundene fehlen oft. Die Ergebnisse sind deshalb zu gut. Liquidität, Käuferanteil und Sicherheitsprüfung von damals gibt es nicht.</p>
+<button id="go">Test starten (ca. 5 Minuten, Seite offen lassen)</button> <span id="state"></span>
+<div id="out"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), API = "https://api.geckoterminal.com/api/v2/networks/solana";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const COST = 3; // % Gebühren + Slippage je Trade
+async function get(url) { // höchstens ca. 24 Anfragen pro Minute
+  for (let i = 0; i < 3; i++) {
+    await sleep(2500);
+    try { const r = await fetch(url); if (r.ok) return r.json(); if (r.status !== 429) break; } catch {}
+    await sleep(20000);
+  }
+  return null;
+}
+const VARIANTS = [];
+for (const [entry, lo, hi] of [["ruhig steigend", 8, 60], ["früh", 3, 25], ["starker Lauf", 25, 100]])
+  for (const stop of [10, 20, 30])
+    for (const [from, trail] of [[20, 15], [40, 25], [15, 8]])
+      VARIANTS.push({ entry, lo, hi, stop, from, trail });
+
+// candles: [zeit, open, high, low, close, volumen], älteste zuerst
+function simulate(c, v) {
+  const trades = []; let j = 0, k = 0, pos = null, block = 0;
+  for (let i = 0; i < c.length; i++) {
+    const [t, , high, low, close] = c[i];
+    if (pos) {
+      // erst mit dem alten Hoch prüfen, damit nicht zu günstig gerechnet wird
+      const stopAt = pos.entry * (1 - v.stop / 100);
+      const trailAt = pos.peak >= pos.entry * (1 + v.from / 100) ? pos.peak * (1 - v.trail / 100) : 0;
+      let exit = 0;
+      if (low <= Math.max(stopAt, trailAt)) exit = Math.min(c[i][1], Math.max(stopAt, trailAt));
+      else if (t - pos.t >= 21600 && close < pos.entry * 1.1) exit = close;
+      if (!exit && i === c.length - 1) exit = close;
+      if (exit) { trades.push((exit / pos.entry - 1) * 100 - COST); pos = null; block = t + 3600; }
+      else pos.peak = Math.max(pos.peak, high);
+      continue;
+    }
+    while (c[j][0] < t - 3600) j++;
+    while (c[k][0] < t - 300) k++;
+    if (t < block || t - c[0][0] < 3600 || i >= c.length - 2) continue;
+    let vol = 0; for (let x = j; x <= i; x++) vol += c[x][5];
+    const c1 = (close / c[j][4] - 1) * 100, c5 = (close / c[k][4] - 1) * 100;
+    if (vol >= 5000 && c1 >= v.lo && c1 <= v.hi && c5 >= .5 && c5 <= 8) {
+      const next = c[i + 1][1]; // Kauf erst in der nächsten Kerze (Verzögerung)
+      pos = { entry: next, peak: next, t };
+    }
+  }
+  return trades;
+}
+const stats = l => ({ n: l.length, avg: l.length ? l.reduce((a, b) => a + b, 0) / l.length : 0, win: l.length ? l.filter(x => x > 0).length / l.length * 100 : 0 });
+
+$("go").onclick = async () => {
+  $("go").disabled = true; $("out").innerHTML = "";
+  const pools = new Set();
+  for (const path of ["trending_pools?page=", "pools?page="])
+    for (let page = 1; page <= 3; page++) {
+      $("state").textContent = "suche Coins…";
+      (await get(`${API}/${path}${page}`))?.data?.forEach(p => pools.add(p.attributes.address));
+    }
+  const data = [], list = [...pools].slice(0, 90);
+  for (const [n, pool] of list.entries()) {
+    $("state").textContent = `lade Kurse ${n + 1}/${list.length}`;
+    const j = await get(`${API}/pools/${pool}/ohlcv/minute?aggregate=1&limit=1000&currency=usd`);
+    const c = j?.data?.attributes?.ohlcv_list?.slice().sort((a, b) => a[0] - b[0]);
+    if (c?.length > 120) data.push(c);
+  }
+  // Hälfte A zum Aussuchen, Hälfte B zum Gegenprüfen
+  const rows = VARIANTS.map(v => {
+    const A = [], B = [];
+    data.forEach((c, i) => (i % 2 ? B : A).push(...simulate(c, v)));
+    return { v, a: stats(A), b: stats(B) };
+  }).sort((x, y) => y.a.avg - x.a.avg);
+  const num = s => `<span class="${s.avg >= 0 ? "up" : "down"}">${s.avg.toFixed(1)} %</span> (${s.n}, ${s.win.toFixed(0)} % Plus)`;
+  const total = rows.reduce((s, r) => s + r.a.n + r.b.n, 0);
+  $("state").textContent = data.length ? `fertig: ${data.length} Coins, ${total} simulierte Trades` : "Keine Kursdaten erreichbar.";
+  if (data.length) $("out").innerHTML = `<table><tr><th>Einstieg / Stop / Nachziehen</th><th>Gruppe A je Trade</th><th>Gegenprobe B je Trade</th></tr>` +
+    rows.slice(0, 10).map(r => `<tr><td>${r.v.entry}, −${r.v.stop} %, ab +${r.v.from} % mit ${r.v.trail} %</td><td>${num(r.a)}</td><td>${num(r.b)}</td></tr>`).join("") + "</table>";
+};
+</script></body></html>
