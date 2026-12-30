@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live-Charts</title>
+<style>
+body{margin:0;background:#0f1115;color:#e8eaf0;font:14px system-ui,sans-serif;display:flex;height:100vh;overflow:hidden}
+aside{width:25%;min-width:220px;border-right:1px solid #272b35;padding:10px;overflow:auto;box-sizing:border-box}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+#bar{padding:8px 12px;border-bottom:1px solid #272b35;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+#chart,#dex{flex:1;min-height:0}#dex{border:0;display:none;width:100%}
+button,input{font:inherit;color:inherit;background:#171a21;border:1px solid #272b35;border-radius:8px;padding:7px 10px}
+button{cursor:pointer}input{width:100%;box-sizing:border-box;margin-bottom:6px}
+.pos{display:block;width:100%;text-align:left;margin-bottom:8px}.pos.on{border-color:#9d8cff}
+.up{color:#3ecf8e}.down{color:#f2646c}.mute{color:#8b92a5;font-size:12px}
+@media(max-width:700px){body{flex-direction:column}aside{width:auto;max-height:35vh}}
+</style>
+</head>
+<body>
+<aside>
+  <h3>Offene Positionen</h3>
+  <div id="sum"></div><div id="list"></div>
+  <details id="setup"><summary>Verbindung</summary>
+    <input id="url" placeholder="https://….workers.dev"><input id="key" type="password" placeholder="Wächter-Passwort">
+    <button id="save">Verbinden</button></details>
+  <p class="mute">Nur zum Anschauen. Hier wird nichts gekauft oder verkauft.</p>
+</aside>
+<main>
+  <div id="bar"><strong id="title">Noch keine Position</strong><span id="info"></span>
+    <button id="toggle">Alle Indikatoren (DexScreener)</button><span id="state" class="mute"></span></div>
+  <div id="chart"></div><iframe id="dex"></iframe>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const get = async (u, o) => { const r = await fetch(u, { ...o, signal: AbortSignal.timeout(10000) }); if (!r.ok) throw new Error(r.status); return r.json(); };
+const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) || "" : localStorage.setItem(k, v); } catch { return ""; } };
+let positions = [], pairs = {}, selected = null, candles = [], loaded = "";
+
+const chart = LightweightCharts.createChart($("chart"), { autoSize: true,
+  layout: { background: { color: "#0f1115" }, textColor: "#8b92a5" },
+  grid: { vertLines: { color: "#1b1f27" }, horzLines: { color: "#1b1f27" } },
+  timeScale: { timeVisible: true, secondsVisible: false },
+  localization: { timeFormatter: t => new Date(t * 1000).toLocaleString("de-DE") } });
+const box = color => chart.addBaselineSeries({ baseValue: { type: "price", price: 0 }, lineWidth: 1,
+  topLineColor: color, topFillColor1: color + "33", topFillColor2: color + "33",
+  bottomLineColor: color, bottomFillColor1: color + "33", bottomFillColor2: color + "33",
+  lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
+const gain = box("#3ecf8e"), loss = box("#f2646c");
+const series = chart.addCandlestickSeries({ upColor: "#3ecf8e", downColor: "#f2646c", borderVisible: false, wickUpColor: "#3ecf8e", wickDownColor: "#f2646c" });
+const line = color => chart.addLineSeries({ color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false });
+const ema9 = line("#f0b35a"), ema21 = line("#9d8cff");
+const volume = chart.addHistogramSeries({ priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
+chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
+let lines = [];
+
+function ema(n) { let v; const k = 2 / (n + 1); return candles.map(c => ({ time: c.time, value: v = v === undefined ? c.close : c.close * k + v * (1 - k) })); }
+
+function draw(fit) {
+  const p = positions.find(x => x.id === selected);
+  if (!p || !candles.length) return;
+  const digits = Math.min(12, Math.max(2, 4 - Math.floor(Math.log10(p.entry))));
+  // Alle Linien gleich formatieren: die Preisachse richtet sich sonst nach dem Kasten und zeigt 0.00
+  for (const x of [gain, loss, series, ema9, ema21]) x.applyOptions({ priceFormat: { type: "price", precision: digits, minMove: 10 ** -digits } });
+  series.setData(candles);
+  ema9.setData(ema(9)); ema21.setData(ema(21));
+  volume.setData(candles.map(c => ({ time: c.time, value: c.volume, color: c.close >= c.open ? "#3ecf8e55" : "#f2646c55" })));
+  // Kasten ab Einstieg: grün bis +50 %, rot bis −20 %
+  const start = p.time / 1000, area = candles.filter(c => c.time + 60 >= start);
+  const target = Math.max(p.entry * 1.5, p.peak || 0);
+  for (const [s, v] of [[gain, target], [loss, p.entry * 0.8]]) {
+    s.applyOptions({ baseValue: { type: "price", price: p.entry } });
+    s.setData(area.map(c => ({ time: c.time, value: v })));
+  }
+  lines.forEach(l => series.removePriceLine(l));
+  const top = (p.peak || p.entry) / p.entry - 1;
+  const marks = [[p.entry, "Einstieg", "#e8eaf0"], [p.entry * 0.8, "Stop-Loss −20 %", "#f2646c"],
+    [p.entry * 0.9, "Früh raus −10 % (nur wenn er fällt)", "#f0b35a"], [p.entry * 1.5, "+50 % (ab hier enger)", "#3ecf8e"]];
+  if (top >= 0.2) marks.push([p.peak * (top >= 0.5 ? 0.9 : 0.85), "Verkauf bei Rücksetzer", "#9d8cff"]);
+  lines = marks.map(([price, title, color]) => series.createPriceLine({ price, title, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true }));
+  if (fit) chart.timeScale().fitContent();
+}
+
+async function loadCandles() {
+  const p = positions.find(x => x.id === selected), pair = p && pairs[p.addr];
+  if (!pair) return;
+  try {
+    const j = await get(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pair.pairAddress}/ohlcv/minute?aggregate=1&limit=500&currency=usd&token=${p.addr}`);
+    if (p.id !== selected) return;
+    candles = j.data.attributes.ohlcv_list.map(([time, open, high, low, close, volume]) => ({ time, open, high, low, close, volume })).sort((a, b) => a.time - b.time);
+    draw(loaded !== p.id); loaded = p.id;
+    $("state").textContent = "live";
+  } catch (e) { $("state").textContent = "Kerzen nicht erreichbar (" + e.message + ")"; }
+}
+
+// Preis alle 2 Sekunden → letzte Kerze lebt mit
+async function tick() {
+  if (!positions.length) return;
+  try {
+    const list = await get(`https://api.dexscreener.com/tokens/v1/solana/${[...new Set(positions.map(p => p.addr))].join(",")}`);
+    for (const a of positions.map(p => p.addr)) {
+      const best = list.filter(x => x.baseToken?.address === a).sort((x, y) => (y.liquidity?.usd || 0) - (x.liquidity?.usd || 0))[0];
+      if (best) pairs[a] = best;
+    }
+  } catch { $("state").textContent = "Preis veraltet"; return renderList(); }
+  const p = positions.find(x => x.id === selected), price = +pairs[p?.addr]?.priceUsd;
+  if (price) {
+    p.peak = Math.max(p.peak || p.entry, price);
+    if (loaded === p.id && candles.length) {
+      const time = Math.floor(Date.now() / 60000) * 60;
+      let c = candles[candles.length - 1];
+      if (time > c.time) candles.push(c = { time, open: price, high: price, low: price, close: price, volume: 0 });
+      c.close = price; c.high = Math.max(c.high, price); c.low = Math.min(c.low, price);
+      draw();
+    } else loadCandles();
+  }
+  renderList();
+}
+
+function renderList() {
+  let inside = 0, now = 0;
+  $("list").innerHTML = positions.map(p => {
+    const price = +pairs[p.addr]?.priceUsd || p.entry, value = p.eur * price / p.entry, diff = value - p.eur;
+    inside += p.eur; now += value;
+    return `<button class="pos ${p.id === selected ? "on" : ""}" data-id="${esc(p.id)}"><strong>${esc(p.name)}</strong> ${p.paper ? '<span class="mute">Test</span>' : ""}<br>
+      drin: ${p.eur.toFixed(0)} € → ${value.toFixed(2)} € <span class="${diff >= 0 ? "up" : "down"}">(${diff >= 0 ? "+" : ""}${(diff / p.eur * 100).toFixed(1)} %)</span></button>`;
+  }).join("") || '<p class="mute">Keine offenen Positionen.</p>';
+  $("sum").innerHTML = positions.length ? `<p>Insgesamt drin: <strong>${inside.toFixed(0)} €</strong><br>Wert jetzt: <strong class="${now >= inside ? "up" : "down"}">${now.toFixed(2)} €</strong></p>` : "";
+  const p = positions.find(x => x.id === selected);
+  $("title").textContent = p ? p.name : "Noch keine Position";
+  $("info").textContent = p && pairs[p.addr] ? "$" + pairs[p.addr].priceUsd : "";
+}
+
+function select(id) {
+  selected = id; candles = []; loaded = "";
+  for (const s of [series, gain, loss, ema9, ema21, volume]) s.setData([]);
+  lines.forEach(l => series.removePriceLine(l)); lines = [];
+  const pair = pairs[positions.find(p => p.id === id)?.addr];
+  $("dex").src = pair ? `https://dexscreener.com/solana/${pair.pairAddress}?embed=1&theme=dark` : "about:blank";
+  renderList(); loadCandles();
+}
+
+// Positionen vom Wächter holen (nur lesen)
+async function sync() {
+  const url = store("chartUrl"), key = store("chartKey");
+  if (!url.startsWith("https://") || !key) { $("setup").open = true; return; }
+  try {
+    const list = await get(url, { headers: { Authorization: "Bearer " + key } });
+    const old = Object.fromEntries(positions.map(p => [p.id, p.peak || 0]));
+    positions = list.map(p => ({ ...p, peak: Math.max(p.peak || p.entry, old[p.id] || 0) }));
+    await tick();
+    if (!positions.some(p => p.id === selected)) positions.length ? select(positions[0].id) : (select(null), renderList());
+  } catch (e) { $("state").textContent = "Wächter nicht erreichbar (" + e.message + ")"; }
+}
+
+$("list").onclick = e => { const id = e.target.closest("[data-id]")?.dataset.id; if (id) select(id); };
+$("toggle").onclick = () => { const on = $("dex").style.display !== "block"; $("dex").style.display = on ? "block" : "none"; $("chart").style.display = on ? "none" : "block"; if (on) select(selected); $("toggle").textContent = on ? "Zurück zum Chart mit Kasten" : "Alle Indikatoren (DexScreener)"; };
+$("save").onclick = () => { store("chartUrl", $("url").value.trim()); store("chartKey", $("key").value.trim()); $("setup").open = false; sync(); };
+$("url").value = store("chartUrl"); $("key").value = store("chartKey");
+sync(); setInterval(sync, 15000); setInterval(tick, 2000); setInterval(loadCandles, 20000);
+</script>
+</body>
+</html>
