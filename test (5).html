@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Signal-Test</title>
+<style>body{background:#0f1115;color:#e8eaf0;font:15px system-ui,sans-serif;max-width:900px;margin:auto;padding:14px}
+button{font:inherit;font-weight:700;background:#9d8cff;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
+table{width:100%;border-collapse:collapse;margin-top:12px}td,th{border-bottom:1px solid #272b35;padding:6px;text-align:right}td:first-child,th:first-child{text-align:left}
+.up{color:#3ecf8e}.down{color:#f2646c}.mute{color:#8b92a5;font-size:13px}input{font:inherit;background:#181b22;color:#e8eaf0;border:1px solid #272b35;border-radius:8px;padding:8px}#copy{position:fixed;right:12px;bottom:16px;background:#ff2fa0;color:#fff;box-shadow:0 3px 14px #000a;z-index:9;padding:14px 18px}body{padding-bottom:80px}</style></head><body>
+<h2>Meine Telegram-Signale (letzte 7 Tage)</h2>
+<p class="mute">Der Wächter speichert jede Kauf-Nachricht. Hier wird jede so durchgespielt, mit hunderten Kombinationen aus Kaufzeitpunkt und Verkaufsregel. Oben steht zuerst, was der Bot jetzt macht. Geld bei 10 € je Trade. 3 % Kosten sind abgezogen. Unter 30 fertigen Signalen ist das Ergebnis eher Zufall.</p>
+<p><input id="url" placeholder="Worker-Adresse"> <input id="key" type="password" placeholder="KEY"></p>
+<button id="load">Signale laden</button> <button id="sim">Strategien ausprobieren</button> <span id="sstate"></span>
+<button id="copy">📋 Ergebnis kopieren</button>
+<div id="sres"></div><div id="slist"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), API = "https://api.geckoterminal.com/api/v2/networks/solana";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const COST = 3; // % Gebühren + Slippage je Trade
+async function get(url) { // höchstens ca. 24 Anfragen pro Minute
+  for (let i = 0; i < 3; i++) {
+    await sleep(2500);
+    try { const r = await fetch(url); if (r.ok) return r.json(); if (r.status !== 429) break; } catch {}
+    await sleep(20000);
+  }
+  return null;
+}
+const stats = l => {
+  const s = l.slice().sort((a, b) => a - b), n = s.length, mean = x => x.length ? x.reduce((a, b) => a + b, 0) / x.length : 0;
+  return { n, avg: mean(s), med: n ? (s[Math.floor((n - 1) / 2)] + s[Math.ceil((n - 1) / 2)]) / 2 : 0,
+    cut: mean(s.slice(0, Math.max(0, n - 3))), max: n ? s[n - 1] : 0, win: n ? s.filter(x => x > 0).length / n * 100 : 0 };
+};
+
+// ---------- Eigene Signale ----------
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k) || ""; localStorage.setItem(k, v); } catch { return ""; } };
+$("url").value = store("chartUrl"); $("key").value = store("chartKey");
+const safe = s => String(s).replace(/[&<>"]/g, x => `&#${x.charCodeAt(0)};`);
+const when = ms => new Date(ms).toLocaleString("de-DE", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+let signals = [];
+// Kaufzeitpunkte: m = Minuten warten, dip = erst nach Rücksetzer (%), up = erst nach weiterem Anstieg (%)
+const ENTRIES = [{ name: "nach 1 Min", m: 1 }, { name: "nach 5 Min", m: 5 }, { name: "nach 15 Min", m: 15 },
+  { name: "Rücksetzer −5 %", dip: 5 }, { name: "Rücksetzer −10 %", dip: 10 }, { name: "Rücksetzer −15 %", dip: 15 }, { name: "Rücksetzer −25 %", dip: 25 },
+  { name: "erst bei +5 %", up: 5 }, { name: "erst bei +10 %", up: 10 }];
+const EXITS = [{ name: "Jetzige Bot-Regeln", now: true }];
+for (const stop of [7, 10, 15, 20, 30, 50]) {
+  for (const [from, trail] of [[10, 5], [15, 8], [20, 15], [40, 25], [100, 30]]) EXITS.push({ name: `Stop −${stop}, ab +${from} Rücksetzer ${trail}`, stop, from, trail });
+  for (const tp of [10, 20, 30, 50, 100, 200]) EXITS.push({ name: `Stop −${stop}, fest +${tp}`, stop, tp });
+  for (const half of [20, 50, 100]) EXITS.push({ name: `Stop −${stop}, Hälfte bei +${half}, Rest ab Einstieg mit Rücksetzer 30`, stop, half });
+  EXITS.push({ name: `Stop −${stop}, Stufen: je ¼ bei 2x, 3x, 5x, 10x`, stop, ladder: [2, 3, 5, 10] });
+  for (const max of [15, 60]) EXITS.push({ name: `Stop −${stop}, nach ${max} Min raus`, stop, max });
+}
+
+// ---------- Kerzen lesen (nur Kerzen VOR dem Kauf, nichts aus der Zukunft) ----------
+function group(c, sec) {
+  const out = [];
+  for (const [t, o, h, l, x, v] of c) {
+    const time = Math.floor(t / sec) * sec, last = out[out.length - 1];
+    if (last?.t === time) { last.h = Math.max(last.h, h); last.l = Math.min(last.l, l); last.c = x; last.v += v; }
+    else out.push({ t: time, o, h, l, c: x, v });
+  }
+  return out;
+}
+const emaOf = (l, n) => l.reduce((m, x) => m === null ? x.c : x.c * 2 / (n + 1) + m * (1 - 2 / (n + 1)), null);
+function rsi(l, n = 14) {
+  let up = 0, down = 0;
+  for (let i = l.length - n; i < l.length; i++) { const d = l[i].c - l[i - 1].c; d > 0 ? up += d : down -= d; }
+  return up + down ? up / (up + down) * 100 : 50;
+}
+const FILTERS = [
+  { name: "ohne Kerzen-Prüfung" },
+  { name: "5-Min-Trend aufwärts", f: k => k.last.c > k.e9 && k.e9 > k.e21 },
+  { name: "15-Min-Trend aufwärts", f: k => k.m15.length >= 5 && k.m15.at(-1).c > emaOf(k.m15, 9) },
+  { name: "höhere Tiefs", f: k => k.m5.at(-1).l > k.m5.at(-2).l && k.m5.at(-2).l > k.m5.at(-3).l },
+  { name: "Ausbruch über die letzte Stunde", f: k => k.last.c >= .99 * Math.max(...k.m5.slice(-13, -1).map(x => x.h)) },
+  { name: "Volumen steigt", f: k => k.vol(k.m5.slice(-3)) > 1.5 * k.vol(k.m5.slice(-15, -3)) / 4 },
+  { name: "grüne Kerze ohne langen Docht", f: k => k.last.c > k.last.o && k.last.h - k.last.c < k.last.c - k.last.o },
+  { name: "nicht überhitzt (RSI unter 70)", f: k => rsi(k.m5) < 70 },
+  { name: "Rücksetzer im Trend", f: k => k.e9 > k.e21 && k.last.l <= k.e9 * 1.01 && k.last.c > k.last.o },
+];
+// Liste: welche Filter zum Kaufzeitpunkt erfüllt sind (zu wenig Vorgeschichte = nicht erfüllt)
+function chartCheck(c, i) {
+  const past = c.slice(0, i), m5 = group(past, 300);
+  if (m5.length < 22) return FILTERS.map(x => !x.f);
+  const k = { m5, m15: group(past, 900), last: m5.at(-1), e9: emaOf(m5, 9), e21: emaOf(m5, 21), vol: l => l.reduce((s, x) => s + x.v, 0) };
+  return FILTERS.map(x => !x.f || x.f(k));
+}
+
+// Sucht die Kaufkerze. null = noch offen oder keine Daten, false = Bedingung nie erfüllt (nicht gekauft)
+function enter(c, sig, e) {
+  const start = sig.time / 1000 + 60 * (e.m || 1), i = c.findIndex(x => x[0] >= start);
+  if (i < 0 || c[i][0] > start + 900) return null;
+  if (e.m) return { i, price: c[i][1], sharp: true };
+  const level = sig.price * (e.dip ? 1 - e.dip / 100 : 1 + e.up / 100);
+  for (let j = i; j < c.length && c[j][0] <= start + 1800; j++)
+    if (e.dip ? c[j][3] <= level : c[j][2] >= level)
+      return { i: j, price: e.dip ? Math.min(c[j][1], level) : Math.max(c[j][1], level), sharp: false };
+  return Date.now() - sig.time > 2700000 ? false : null;
+}
+
+// Ergebnis in % nach Kosten; null = läuft noch
+function play(c, sig, b, v) {
+  const entry = b.price, t0 = c[b.i][0];
+  let peak = entry, open = 1, got = 0, halved = false, step = 0;
+  const sell = (part, p) => { got += part * (p / entry - 1) * 100; open -= part; };
+  for (let i = b.i; i < c.length; i++) {
+    const [t, o, high, low, close] = c[i], first = i === b.i && !b.sharp;
+    const top = (peak / entry - 1) * 100;
+    let line = entry * (1 - (v.now ? 20 : v.stop) / 100);
+    const trail = v.now ? (top >= 50 ? 10 : top >= 20 ? 15 : 0) : (v.from && top >= v.from ? v.trail : 0);
+    if (trail) line = Math.max(line, peak * (1 - trail / 100));
+    if (halved) line = Math.max(entry, peak * .7);
+    // Immer zuerst der Verlustfall, damit nichts schöngerechnet wird
+    if (low <= line) { sell(open, first ? line : Math.min(o, line)); return got - COST; }
+    if (first) continue; // Reihenfolge innerhalb der Kaufkerze ist unbekannt
+    if (v.tp && high >= entry * (1 + v.tp / 100)) { sell(open, entry * (1 + v.tp / 100)); return got - COST; }
+    if (v.half && !halved && high >= entry * (1 + v.half / 100)) { sell(.5, entry * (1 + v.half / 100)); halved = true; }
+    while (v.ladder && step < 4 && high >= entry * v.ladder[step]) sell(.25, entry * v.ladder[step++]);
+    if (open <= 0) return got - COST;
+    if (v.now) {
+      let k = i; while (k > b.i && t - c[k][0] < 300) k--;
+      if (close <= entry * .9 && close <= c[k][4] * .97) { sell(open, close); return got - COST; }
+    }
+    if ((v.max && t - t0 >= v.max * 60) || (t - t0 >= 21600 && close < entry * 1.1)) { sell(open, close); return got - COST; }
+    peak = Math.max(peak, high);
+  }
+  if (Date.now() - sig.time <= 28800000) return null;
+  sell(open, c[c.length - 1][4]); return got - COST;
+}
+
+async function load() {
+  const url = $("url").value.trim(), key = $("key").value.trim();
+  store("chartUrl", url); store("chartKey", key);
+  try {
+    const u = new URL(url); u.searchParams.set("signals", "1");
+    const r = await fetch(u, { headers: { authorization: "Bearer " + key } });
+    const j = await r.json();
+    if (!Array.isArray(j) || j.some(x => !x.pool)) throw 0;
+    signals = j.sort((a, b) => b.time - a.time);
+  } catch { $("sstate").textContent = "Nicht geklappt: Adresse, KEY und neue worker.js prüfen."; return false; }
+  $("sstate").textContent = `${signals.length} Signale gespeichert`;
+  return true;
+}
+function list(results) {
+  $("slist").innerHTML = signals.length ? `<table><tr><th>Coin</th><th>Nachricht</th><th>Jetzige Regeln</th></tr>` + signals.map((s, i) => {
+    const x = results?.[i];
+    return `<tr><td><a style="color:#9d8cff" target="_blank" rel="noopener" href="https://dexscreener.com/solana/${encodeURIComponent(s.addr)}">${safe(s.name)}</a>${s.sent === false ? ' <span class="mute">(nicht gesendet: Chart)</span>' : ""}</td><td>${when(s.time)}</td><td>${x === undefined ? "–" : x === null ? "läuft / keine Daten" : pct(x)}</td></tr>`;
+  }).join("") + "</table>" : "";
+}
+const pct = x => `<span class="${x >= 0 ? "up" : "down"}">${x.toFixed(1)} %</span>`;
+$("load").onclick = async () => { if (await load()) { $("sres").innerHTML = ""; list(); } };
+$("sim").onclick = async () => {
+  if (!await load()) return;
+  $("sim").disabled = true; $("sres").innerHTML = "";
+  const candles = [];
+  for (const [n, s] of signals.entries()) {
+    $("sstate").textContent = `lade Kurse ${n + 1}/${signals.length} (Seite offen lassen)`;
+    const j = await get(`${API}/pools/${encodeURIComponent(s.pool)}/ohlcv/minute?aggregate=1&limit=1000&currency=usd&token=${encodeURIComponent(s.addr)}&before_timestamp=${Math.floor(s.time / 1000) + 28800}`);
+    candles.push(j?.data?.attributes?.ohlcv_list?.slice().sort((a, b) => a[0] - b[0]) || []);
+  }
+  const eur = x => `<span class="${x >= 0 ? "up" : "down"}">${x.toFixed(2)} €</span>`;
+  const sum = l => l.reduce((a, b) => a + b, 0) / 10; // € bei 10 € je Trade
+  // Ältere Hälfte zum Aussuchen, neuere zum Gegenprüfen (signals ist neueste zuerst)
+  const cut = Math.ceil(signals.length / 2);
+  const all = [];
+  for (const e of ENTRIES) {
+    const buys = signals.map((s, i) => enter(candles[i], s, e));
+    const checks = buys.map((b, i) => b ? chartCheck(candles[i], b.i) : []);
+    for (const v of EXITS) {
+      const res = signals.map((s, i) => buys[i] ? play(candles[i], s, buys[i], v) : null);
+      FILTERS.forEach((flt, f) => {
+      const r = res.map((x, i) => checks[i][f] ? x : null);
+      const A = r.slice(cut).filter(x => x !== null), B = r.slice(0, cut).filter(x => x !== null);
+      const done = [...A, ...B], best = Math.max(0, ...A);
+      all.push({ e, v, flt, r, A, B, n: done.length, win: done.filter(x => x > 0).length / (done.length || 1) * 100, rank: A.length >= 3 ? (sum(A) - best / 10) / A.length : -1e9 });
+      });
+    }
+  }
+  const now = all[0];
+  list(now.r);
+  const rows = [now, ...all.slice(1).sort((a, b) => b.rank - a.rank).filter(x => x.rank > -1e9).slice(0, 15)];
+  const both = all.filter(x => x.A.length >= 3 && x.B.length >= 3 && sum(x.A) > 0 && sum(x.B) > 0).length;
+  const done = now.n;
+  const byFilter = all.filter(x => x.e === ENTRIES[0] && x.v === EXITS[0]);
+  if (done) $("sres").innerHTML = `<h3>Welche Kerzen-Prüfung hilft? (jetzige Verkaufsregeln)</h3><table><tr><th>Nur kaufen, wenn …</th><th>Trades</th><th>Summe</th><th>je Trade</th><th>Plus</th></tr>` +
+    byFilter.map(x => { const d = [...x.A, ...x.B]; return `<tr><td>${x.flt.name}</td><td>${d.length}</td><td>${eur(sum(d))}</td><td>${eur(d.length ? sum(d) / d.length : 0)}</td><td>${x.win.toFixed(0)} %</td></tr>`; }).join("") + `</table><p><b>${all.length} Strategien getestet.</b> In beiden Hälften im Plus: ${both}.${done < 30 ? " <span class='down'>Noch zu wenig Signale: Gute Zeilen können reiner Zufall sein.</span>" : ""}</p>
+    <table><tr><th>Kauf / Verkauf</th><th>Ältere Hälfte</th><th>Neuere Hälfte (Gegenprobe)</th><th>Plus</th></tr>` +
+    rows.map(x => `<tr><td>${x.e.name}<br><span class="mute">${x.v.name}<br>Kerzen: ${x.flt.name}</span></td><td>${eur(sum(x.A))}<br><span class="mute">${x.A.length} Trades</span></td><td>${eur(sum(x.B))}<br><span class="mute">${x.B.length} Trades</span></td><td>${x.win.toFixed(0)} %</td></tr>`).join("") + "</table>";
+  $("sstate").textContent = `${done} von ${signals.length} Signalen fertig ausgewertet`;
+  $("sim").disabled = false;
+};
+
+// Alles, was auf der Seite steht, als Text in die Zwischenablage
+$("copy").onclick = async () => {
+  const table = id => [...$(id).querySelectorAll("p, h3, tr")].map(r => r.tagName === "TR" ? [...r.cells].map(c => c.innerText.replace(/\n/g, " / ")).join(" | ") : r.innerText).join("\n");
+  if (!$("sres").innerText.trim()) { $("copy").textContent = "Erst „Strategien ausprobieren“!"; }
+  else {
+    const text = `Test vom ${new Date().toLocaleString("de-DE")}: ${$("sstate").textContent}\n${table("sres")}\n\n${table("slist")}`;
+    try { await navigator.clipboard.writeText(text); $("copy").textContent = "✅ Kopiert, jetzt bei Claude einfügen"; }
+    catch { prompt("Text markieren und kopieren:", text); }
+  }
+  setTimeout(() => $("copy").textContent = "📋 Ergebnis kopieren", 3000);
+};
+</script></body></html>
